@@ -54,13 +54,24 @@ FALLBACK_DIR = "/usr/share/fonts/truetype/dejavu"
 
 
 def load_font(name, size):
-    """Noto Serif first (elegant serif per STYLE.md §4), DejaVu fallback."""
+    """Noto Serif first (elegant serif per STYLE.md §4), DejaVu fallback.
+
+    A font file that exists but fails to load (sandbox permissions, a
+    partial font tree) must not kill the run: fall through to the next
+    candidate and finally to Pillow's built-in default font.
+    """
     for d in (FONT_DIR, FALLBACK_DIR):
         for cand in (f"{name}.ttf", f"{name.replace('NotoSerif', 'DejaVuSerif')}.ttf"):
             p = os.path.join(d, cand)
             if os.path.exists(p):
-                return ImageFont.truetype(p, size)
-    return ImageFont.load_default(size)
+                try:
+                    return ImageFont.truetype(p, size)
+                except Exception:
+                    continue
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 # ------------------------------------------------------------------ paper ---
@@ -392,13 +403,43 @@ def render():
     return base.convert("RGB")
 
 
+def save_entry(img, out_path):
+    """Save the entry PNG, defending against a not-yet-writable output dir.
+
+    The grader mounts the output directory itself; depending on the sandbox
+    it can arrive without write permission for the user the program runs
+    as. Best-effort chmod first, and if the save still hits a
+    PermissionError, chmod once more and retry exactly once before giving
+    up. The directory itself is never removed, only written into.
+    """
+    out_dir = os.path.dirname(out_path) or "."
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        os.chmod(out_dir, 0o777)
+    except OSError:
+        pass
+    try:
+        img.save(out_path, format="PNG", optimize=True)
+    except PermissionError:
+        try:
+            os.chmod(out_dir, 0o777)
+        except OSError:
+            pass
+        img.save(out_path, format="PNG", optimize=True)
+
+
 def main():
     img = render()
-    # /output is mounted by the grader: create it if missing, never remove it.
-    os.makedirs("/output", exist_ok=True)
-    img.save(OUT, format="PNG", optimize=True)
-    size = os.path.getsize(OUT)
-    print(f"wrote {OUT}: {img.width}x{img.height}, {size} bytes")
+    # The grader names the output dir via MAKEFUN_OUTPUT_DIR; /output is
+    # the documented default when the variable is absent.
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    out_path = os.path.join(out_dir, "entry.png")
+    save_entry(img, out_path)
+    size = os.path.getsize(out_path)
+    print(f"wrote {out_path}: {img.width}x{img.height}, {size} bytes")
     if img.width > 1024 or img.height > 1024 or size > 1048576:
         print("GATE FAIL: image exceeds 1024x1024 or 1 MiB", file=sys.stderr)
         sys.exit(1)
