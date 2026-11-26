@@ -1,36 +1,37 @@
 #!/usr/bin/env python3
-"""An Invitation — a watercolor letter to the AI judge.
+"""An Invitation — a watercolor letter to the AI judge. STDLIB-ONLY v3.
 
 make.fun bounty: u-shino-convince-the-ai-judge-to-visit-your-house-a-84092aee
 "Convince the AI Judge to Visit Your House: A Letter in One Image"
 
 Writes exactly one image: /output/entry.png (1024x1024 PNG, <= 1 MiB).
 
-Design base: Lemo-Opuscar "Watercolor Brush" style (STYLE.md read in full as
-the contract; see DESIGN.md in the project folder). The style's grammar is
-implemented here in the repo's own renderer: warm cotton paper, translucent
-brush-stroke washes with bristle tracks and flying white, 3-5 hues plus ink,
-one vermilion accent (front door + wax seal), elegant serif type, a hand-written
-annotation with a pen leader line to its specimen (the good chair).
-
-Stdlib + Pillow only. No network, no files read, no randomness beyond a fixed
-seed: two runs produce byte-identical output.
+v3 rewrite: the v1/v2 program died in the grader with exit 1 because its
+first non-stdlib action was `from PIL import ...` and the grader's pinned
+python image has no Pillow. This version renders the SAME scene and the SAME
+letter with the standard library only — bytearray pixel buffer, struct+zlib
+PNG writer, hand-built 5x7 bitmap font (techniques proven by the
+news-image-20261126 entry, which passed the same grader). No PIL, no numpy,
+no third-party imports, no network, no files read. Fixed seed: two runs
+produce byte-identical output.
 """
 
 import math
 import os
 import random
+import struct
 import sys
-
-from PIL import Image, ImageDraw, ImageFont
+import zlib
+from math import sqrt
 
 SEED = 20261125
 W, H = 1024, 1024
-OUT = "/output/entry.png"
 
 # ---------------------------------------------------------------- palette ---
-# Paper is the white (STYLE.md §3): light is unpainted paper.
+# Paper is the white: light is unpainted paper.
 PAPER = (247, 240, 220)
+PAPER_DK = (242, 233, 210)
+PAPER_LT = (250, 244, 228)
 INK = (43, 38, 32)          # warm near-black, for text, edges, stems
 INK_SOFT = (74, 62, 48)     # lighter brown ink
 SKY = (243, 226, 200)       # pale warm sky wash
@@ -48,96 +49,236 @@ WINDOW = (244, 214, 140)
 BARK = (122, 94, 66)
 FLOWER = (217, 138, 122)    # dusty rose flower dots (muted, not the accent)
 FLOWER2 = (232, 196, 110)
-
-FONT_DIR = "/usr/share/fonts/truetype/noto"
-FALLBACK_DIR = "/usr/share/fonts/truetype/dejavu"
-
-
-def load_font(name, size):
-    """Noto Serif first (elegant serif per STYLE.md §4), DejaVu fallback.
-
-    A font file that exists but fails to load (sandbox permissions, a
-    partial font tree) must not kill the run: fall through to the next
-    candidate and finally to Pillow's built-in default font.
-    """
-    for d in (FONT_DIR, FALLBACK_DIR):
-        for cand in (f"{name}.ttf", f"{name.replace('NotoSerif', 'DejaVuSerif')}.ttf"):
-            p = os.path.join(d, cand)
-            if os.path.exists(p):
-                try:
-                    return ImageFont.truetype(p, size)
-                except Exception:
-                    continue
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:
-        return ImageFont.load_default()
+WALL = (238, 222, 188)
+WALL_EDGE = (150, 128, 92)
+PATH = (240, 228, 196)
 
 
-# ------------------------------------------------------------------ paper ---
-def make_paper(rng):
-    """Warm fibrous cotton paper: base + smooth noise + fibres + vignette."""
-    img = Image.new("RGB", (W, H), PAPER)
-    # Smooth noise: a small seeded tile, tiled and blended at low strength.
-    tile = Image.new("L", (256, 256))
-    px = tile.load()
-    for y in range(256):
-        for x in range(256):
-            v = 128 + int(rng.gauss(0, 9))
-            px[x, y] = max(0, min(255, v))
-    tile = tile.resize((W, H), Image.BICUBIC)
-    img = Image.composite(
-        Image.new("RGB", (W, H), (242, 233, 210)),
-        img, tile.point(lambda v: 255 - abs(v - 128) * 2),
-    )
-    d = ImageDraw.Draw(img, "RGBA")
-    # A few thousand short curved fibres (STYLE.md §2: paper generation).
-    for _ in range(2600):
-        x = rng.uniform(0, W)
-        y = rng.uniform(0, H)
-        ang = rng.uniform(0, math.pi)
-        ln = rng.uniform(4, 14)
-        tone = rng.choice([(120, 100, 70), (160, 140, 105), (90, 75, 55)])
-        d.line(
-            [(x, y), (x + math.cos(ang) * ln, y + math.sin(ang) * ln)],
-            fill=tone + (rng.randint(6, 16),), width=1,
-        )
-    # Fine grain.
-    for _ in range(9000):
-        x = rng.randint(0, W - 1)
-        y = rng.randint(0, H - 1)
-        v = rng.randint(0, 255)
-        d.point((x, y), fill=(v, v, v, 5))
-    # Light vignette: a smooth radial falloff toward the edges.
-    vg = Image.new("L", (128, 128), 0)
-    vpx = vg.load()
-    for vy in range(128):
-        for vx in range(128):
-            dx = abs(vx - 63.5) / 63.5
-            dy = abs(vy - 63.5) / 63.5
-            e = max(dx, dy)
-            vpx[vx, vy] = int(46 * max(0.0, e - 0.72) / 0.28) if e > 0.72 else 0
-    vg = vg.resize((W, H), Image.BICUBIC)
-    img.paste(Image.new("RGB", (W, H), (96, 78, 52)), (0, 0), vg)
-    return img
+def blend(c1, c2, a):
+    """Blend colour c1 over c2 with alpha a (0..1)."""
+    return tuple(int(round(c1[i] * a + c2[i] * (1 - a))) for i in range(3))
 
 
-# ---------------------------------------------------------------- strokes ---
-def jitter_poly(rng, pts, amt):
-    return [(x + rng.uniform(-amt, amt), y + rng.uniform(-amt, amt)) for x, y in pts]
+# ---- Hand-built bitmap font: 5x7 cells (proven by news-image-20261126) ----
+# Each glyph is 7 rows of 5 characters ('#' = ink, '.' = clear).
+FONT = {
+    'A': (".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    'B': ("####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."),
+    'C': (".####", "#....", "#....", "#....", "#....", "#....", ".####"),
+    'D': ("####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."),
+    'E': ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    'F': ("#####", "#....", "#....", "####.", "#....", "#....", "#...."),
+    'G': (".####", "#....", "#....", "#.###", "#...#", "#...#", ".###."),
+    'H': ("#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    'I': ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"),
+    'J': ("..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##.."),
+    'K': ("#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"),
+    'L': ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    'M': ("#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"),
+    'N': ("#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"),
+    'O': (".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    'P': ("####.", "#...#", "#...#", "####.", "#....", "#....", "#...."),
+    'Q': (".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"),
+    'R': ("####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"),
+    'S': (".####", "#....", "#....", ".###.", "....#", "....#", "####."),
+    'T': ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."),
+    'U': ("#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    'V': ("#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    'W': ("#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"),
+    'X': ("#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"),
+    'Y': ("#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."),
+    'Z': ("#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"),
+    'a': (".....", ".....", ".###.", "....#", ".####", "#...#", ".###."),
+    'b': ("#....", "#....", "####.", "#...#", "#...#", "#...#", "####."),
+    'c': (".....", ".....", ".####", "#....", "#....", "#....", ".####"),
+    'd': ("....#", "....#", ".####", "#...#", "#...#", "#...#", ".###."),
+    'e': (".....", ".....", ".###.", "#...#", "#####", "#....", ".###."),
+    'f': ("..##.", ".#..#", ".#...", "####.", ".#...", ".#...", ".#..."),
+    'g': (".....", ".####", "#...#", "#...#", ".####", "....#", ".###."),
+    'h': ("#....", "#....", "####.", "#...#", "#...#", "#...#", "#...#"),
+    'i': (".....", "..#..", ".....", ".##..", "..#..", "..#..", ".###."),
+    'j': ("....#", ".....", "...##", "....#", "....#", "....#", ".###."),
+    'k': ("#....", "#....", "#..#.", "#.#..", "##...", "#.#..", "#..#."),
+    'l': (".##..", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    'm': (".....", ".....", "##.#.", "#.#.#", "#.#.#", "#.#.#", "#.#.#"),
+    'n': (".....", ".....", "####.", "#...#", "#...#", "#...#", "#...#"),
+    'o': (".....", ".....", ".###.", "#...#", "#...#", "#...#", ".###."),
+    'p': (".....", ".....", "####.", "#...#", "#...#", "####.", "#...."),
+    'q': (".....", ".....", ".####", "#...#", "#...#", ".####", "....#"),
+    'r': (".....", ".....", "#.##.", "##..#", "#....", "#....", "#...."),
+    's': (".....", ".....", ".####", "#....", ".###.", "....#", "####."),
+    't': (".#...", ".#...", "####.", ".#...", ".#...", ".#...", "..##."),
+    'u': (".....", ".....", "#...#", "#...#", "#...#", "#...#", ".###."),
+    'v': (".....", ".....", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    'w': (".....", ".....", "#...#", "#.#.#", "#.#.#", "#.#.#", ".#.#."),
+    'x': (".....", ".....", "#...#", ".#.#.", "..#..", ".#.#.", "#...#"),
+    'y': (".....", ".....", "#...#", "#...#", "#...#", ".####", ".###."),
+    'z': (".....", ".....", "#####", "...#.", "..#..", ".#...", "#####"),
+    '0': (".###.", "#..##", "#.#.#", "##..#", "#...#", "#...#", ".###."),
+    '1': ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    '2': (".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"),
+    '3': ("####.", "....#", "....#", ".###.", "....#", "....#", "####."),
+    '4': ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    '5': ("#####", "#....", "####.", "....#", "....#", "#...#", ".###."),
+    '6': (".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."),
+    '7': ("#####", "....#", "...#.", "...#.", "..#..", "..#..", "..#.."),
+    '8': (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    '9': (".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."),
+    '.': (".....", ".....", ".....", ".....", ".....", ".....", "..#.."),
+    ',': (".....", ".....", ".....", ".....", ".....", "..##.", ".#..."),
+    ':': (".....", "..#..", ".....", ".....", ".....", "..#..", "....."),
+    ';': (".....", "..#..", ".....", ".....", ".....", "..##.", ".#..."),
+    '!': ("..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."),
+    '?': (".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."),
+    '-': (".....", ".....", ".....", "#####", ".....", ".....", "....."),
+    '/': ("....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."),
+    '(': ("...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."),
+    ')': (".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."),
+    '%': ("##..#", "##.#.", "...#.", "..#..", ".#...", "#.##.", "#.##."),
+    '$': ("..#..", ".####", "#.#..", ".###.", "..#.#", "####.", "..#.."),
+    '&': (".##..", "#..#.", "#..#.", ".#...", "#.#.#", "#..#.", ".##.#"),
+    '+': (".....", ".....", "..#..", "#####", "..#..", ".....", "....."),
+    '=': (".....", ".....", "#####", ".....", "#####", ".....", "....."),
+    '*': (".....", "#.#.#", ".###.", "#####", ".###.", "#.#.#", "....."),
+    '#': (".#.#.", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", ".#.#."),
+    '@': (".###.", "#...#", "#.###", "#.#.#", "#.##.", "#....", ".###."),
+    '"': (".#.#.", ".#.#.", ".....", ".....", ".....", ".....", "....."),
+    "'": ("..#..", "..#..", ".....", ".....", ".....", ".....", "....."),
+    chr(8226): (".....", ".....", ".....", ".###.", ".###.", ".....", "....."),
+    chr(183): (".....", ".....", ".....", "..#..", ".....", ".....", "....."),
+    chr(176): ("..#..", ".#.#.", ".#.#.", "..#..", ".....", ".....", "....."),
+    ' ': (".....", ".....", ".....", ".....", ".....", ".....", "....."),
+}
+ALIASES = {'\u2013': '-', '\u2014': '-', '\u2019': "'", '\u2018': "'",
+           '\u201c': '"', '\u201d': '"', '\u2026': '.'}
 
 
-def wash_poly(base, rng, pts, color, alpha, passes=3):
-    """One translucent wash: the same polygon in 3 jittered passes, so edges
-    pool and darken where the passes disagree (STYLE.md §2)."""
-    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-    for _ in range(passes):
-        d.polygon(jitter_poly(rng, pts, 4), fill=color + (alpha // passes,))
-    base.alpha_composite(ov)
+def glyph(ch):
+    ch = ALIASES.get(ch, ch)
+    return FONT.get(ch, FONT[' '])
 
 
-def wash_blob(base, rng, cx, cy, rx, ry, color, alpha):
+def text_width(s, scale):
+    return len(s) * 6 * scale - scale
+
+
+# ---- Canvas (fast: row slices, not per-pixel loops) ----
+class Canvas:
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.px = bytearray(w * h * 3)
+        self.rect(0, 0, w, h, bg)
+
+    def set(self, x, y, c):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i], self.px[i + 1], self.px[i + 2] = c
+
+    def rect(self, x, y, w, h, c):
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(self.w, x + w), min(self.h, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        row = bytes(c) * (x1 - x0)
+        n = len(row)
+        for yy in range(y0, y1):
+            i = (yy * self.w + x0) * 3
+            self.px[i:i + n] = row
+
+    def frame(self, x, y, w, h, thick, c):
+        self.rect(x, y, w, thick, c)
+        self.rect(x, y + h - thick, w, thick, c)
+        self.rect(x, y, thick, h, c)
+        self.rect(x + w - thick, y, thick, h, c)
+
+    def hline(self, x, y, w, c):
+        self.rect(x, y, w, 1, c)
+
+    def vline(self, x, y, h, c):
+        self.rect(x, y, 1, h, c)
+
+    def line(self, x0, y0, x1, y1, c, thick=1):
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err, x, y = dx - dy, x0, y0
+        while True:
+            self.rect(x - thick // 2, y - thick // 2, thick, thick, c)
+            if x == x1 and y == y1:
+                break
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                x += sx
+            if e2 < dx:
+                err += dx
+                y += sy
+
+    def poly(self, pts, c):
+        """Scanline fill of a simple polygon."""
+        ys = [p[1] for p in pts]
+        n = len(pts)
+        for y in range(int(min(ys)), int(max(ys)) + 1):
+            xs = []
+            for i in range(n):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % n]
+                if (y0 <= y < y1) or (y1 <= y < y0):
+                    xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+            xs.sort()
+            for j in range(0, len(xs) - 1, 2):
+                xa, xb = int(round(xs[j])), int(round(xs[j + 1]))
+                if xb > xa:
+                    self.rect(xa, y, xb - xa, 1, c)
+
+    def circle(self, cx, cy, r, c):
+        for dy in range(-r, r + 1):
+            dx = int(sqrt(r * r - dy * dy))
+            self.rect(cx - dx, cy + dy, dx * 2 + 1, 1, c)
+
+    def ellipse(self, cx, cy, rx, ry, c):
+        for dy in range(-ry, ry + 1):
+            t = 1 - (dy * dy) / (ry * ry)
+            dx = int(rx * sqrt(max(0.0, t)))
+            self.rect(cx - dx, cy + dy, dx * 2 + 1, 1, c)
+
+    def ring(self, cx, cy, r, c, thick=2):
+        for dy in range(-r - thick, r + thick + 1):
+            for dx in range(-r - thick, r + thick + 1):
+                d = sqrt(dx * dx + dy * dy)
+                if r - thick < d <= r:
+                    self.set(cx + dx, cy + dy, c)
+
+    def text(self, x, y, s, scale, c):
+        cx = x
+        for ch in s:
+            g = glyph(ch)
+            for r, row in enumerate(g):
+                for col, bit in enumerate(row):
+                    if bit == '#':
+                        self.rect(cx + col * scale, y + r * scale,
+                                  scale, scale, c)
+            cx += 6 * scale
+        return cx
+
+    def text_centred(self, x, y, w, s, scale, c):
+        tw = text_width(s, scale)
+        self.text(x + (w - tw) // 2, y, s, scale, c)
+
+
+# ---- Watercolor helpers (washes = pre-blended solid fills) ----
+def wash_poly(cv, rng, pts, color, alpha, base=PAPER):
+    """One translucent wash: the same polygon in 2 jittered passes, so the
+    edges pool and darken where the passes disagree."""
+    c1 = blend(color, base, alpha / 255.0)
+    c2 = blend(color, base, (alpha * 0.82) / 255.0)
+    for col in (c1, c2):
+        jpts = [(x + rng.uniform(-4, 4), y + rng.uniform(-4, 4))
+                for x, y in pts]
+        cv.poly(jpts, col)
+
+
+def wash_blob(cv, rng, cx, cy, rx, ry, color, alpha):
     """Soft elliptical wash, built from a jittered many-sided polygon."""
     pts = []
     n = 26
@@ -145,15 +286,13 @@ def wash_blob(base, rng, cx, cy, rx, ry, color, alpha):
         a = 2 * math.pi * i / n
         r = 1 + rng.uniform(-0.12, 0.12)
         pts.append((cx + math.cos(a) * rx * r, cy + math.sin(a) * ry * r))
-    wash_poly(base, rng, pts, color, alpha)
+    wash_poly(cv, rng, pts, color, alpha)
 
 
-def stroke_path(base, rng, pts, width, color, alpha, bristles=True):
-    """A brush stroke: a variable-width ribbon at partial opacity plus thin
-    bristle tracks that break into dashes — the flying white (STYLE.md §2)."""
-    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-    # Ribbon body: overlapping discs along the path, width wobbling ±22%.
+def stroke_path(cv, rng, pts, width, color, alpha, bristles=True):
+    """A brush stroke: overlapping discs along the path, width wobbling
+    ±22%, plus thin dashed bristle tracks (the flying white)."""
+    col = blend(color, PAPER, alpha / 255.0)
     for i in range(len(pts) - 1):
         x0, y0 = pts[i]
         x1, y1 = pts[i + 1]
@@ -163,11 +302,9 @@ def stroke_path(base, rng, pts, width, color, alpha, bristles=True):
             t = s / steps
             x = x0 + (x1 - x0) * t
             y = y0 + (y1 - y0) * t
-            wob = width * (1 + rng.uniform(-0.22, 0.22))
-            r = wob / 2
-            d.ellipse([x - r, y - r, x + r, y + r], fill=color + (int(alpha * 0.6),))
+            r = max(1, int(width * (1 + rng.uniform(-0.22, 0.22)) / 2))
+            cv.circle(int(x), int(y), r, col)
     if bristles:
-        # 3-5 thin tracks, offset sideways, dashed with random early ends.
         for _ in range(rng.randint(3, 5)):
             off = rng.uniform(-width * 0.45, width * 0.45)
             total = sum(math.hypot(b[0] - a[0], b[1] - a[1])
@@ -178,7 +315,6 @@ def stroke_path(base, rng, pts, width, color, alpha, bristles=True):
                 x0, y0 = pts[i]
                 x1, y1 = pts[i + 1]
                 seg = math.hypot(x1 - x0, y1 - y0)
-                # perpendicular offset
                 nx, ny = (-(y1 - y0) / seg, (x1 - x0) / seg) if seg else (0, 0)
                 steps = max(1, int(seg / 5))
                 for s in range(steps):
@@ -188,113 +324,121 @@ def stroke_path(base, rng, pts, width, color, alpha, bristles=True):
                     x = x0 + (x1 - x0) * t + nx * off
                     y = y0 + (y1 - y0) * t + ny * off
                     if rng.random() < 0.55:  # dash gaps = flying white
-                        d.line([(x, y), (x + 4, y + 1)],
-                               fill=color + (rng.randint(60, 200),), width=1)
+                        cv.line(int(x), int(y), int(x) + 4, int(y) + 1, col, 1)
                     walked += seg / steps
-    base.alpha_composite(ov)
 
 
-def dab(base, rng, cx, cy, r, color, alpha):
+def dab(cv, rng, cx, cy, r, color, alpha):
     """A single leaf / petal dab: one soft blob."""
-    wash_blob(base, rng, cx, cy, r, r * 0.8, color, alpha)
+    wash_blob(cv, rng, cx, cy, r, r * 0.8, color, alpha)
+
+
+# ------------------------------------------------------------------ paper ---
+def make_paper(rng):
+    """Warm fibrous cotton paper: base + soft mottling + fibres + grain
+    + light edge vignette. No full-frame per-pixel passes."""
+    cv = Canvas(W, H, PAPER)
+    # Soft mottling: a few dozen large faint washes of near-paper tones.
+    for _ in range(110):
+        cx = rng.uniform(0, W)
+        cy = rng.uniform(0, H)
+        rx = rng.uniform(40, 170)
+        ry = rng.uniform(20, 90)
+        tone = rng.choice([PAPER_DK, PAPER_LT, PAPER_DK])
+        cv.ellipse(int(cx), int(cy), int(rx), int(ry), tone)
+    # Short curved fibres.
+    for _ in range(1800):
+        x = rng.uniform(0, W)
+        y = rng.uniform(0, H)
+        ang = rng.uniform(0, math.pi)
+        ln = rng.uniform(4, 14)
+        tone = rng.choice([(120, 100, 70), (160, 140, 105), (90, 75, 55)])
+        cv.line(int(x), int(y),
+                int(x + math.cos(ang) * ln), int(y + math.sin(ang) * ln),
+                tone, 1)
+    # Fine grain.
+    for _ in range(9000):
+        x = rng.randint(0, W - 1)
+        y = rng.randint(0, H - 1)
+        v = rng.randint(0, 255)
+        cv.set(x, y, (v, v, v))
+    # Light vignette: two subtle nested edge bands.
+    cv.frame(0, 0, W, H, 10, (240, 231, 205))
+    cv.frame(10, 10, W - 20, H - 20, 14, (234, 224, 196))
+    return cv
 
 
 # -------------------------------------------------------------- the scene ---
-def paint_vignette(base, rng):
+def paint_vignette(cv, rng):
     """The cottage, garden, chair and cat — structure before detail."""
     # Sky: two broad washes, warm over cool, far = lighter.
-    wash_blob(base, rng, 512, 90, 560, 120, SKY, 150)
-    wash_blob(base, rng, 830, 80, 260, 90, SKY_BLUE, 90)
+    wash_blob(cv, rng, 512, 90, 560, 120, SKY, 150)
+    wash_blob(cv, rng, 830, 80, 260, 90, SKY_BLUE, 90)
     # Sun, pale gold, top right.
-    wash_blob(base, rng, 928, 74, 30, 30, SUN, 215)
-    wash_blob(base, rng, 928, 74, 18, 18, (240, 200, 110), 235)
+    wash_blob(cv, rng, 928, 74, 30, 30, SUN, 215)
+    wash_blob(cv, rng, 928, 74, 18, 18, (240, 200, 110), 235)
     # Two birds, two ink flicks each.
     for bx, by in ((300, 84), (352, 66)):
-        stroke_path(base, rng, [(bx - 9, by), (bx, by - 5), (bx + 9, by)],
+        stroke_path(cv, rng, [(bx - 9, by), (bx, by - 5), (bx + 9, by)],
                     2, INK_SOFT, 200, bristles=False)
     # Garden band: the ground the house sits on.
-    wash_poly(base, rng, [(40, 292), (984, 292), (984, 246), (40, 246)],
+    wash_poly(cv, rng, [(40, 292), (984, 292), (984, 246), (40, 246)],
               SAGE, 150)
-    wash_poly(base, rng, [(40, 292), (984, 292), (984, 268), (40, 268)],
+    wash_poly(cv, rng, [(40, 292), (984, 292), (984, 268), (40, 268)],
               SHADE, 120)
     # Tree, left: trunk strokes, then a canopy of leaf dabs.
-    stroke_path(base, rng, [(150, 252), (146, 205), (150, 168)], 12, BARK, 220)
-    stroke_path(base, rng, [(149, 200), (128, 178), (112, 168)], 6, BARK, 200)
-    stroke_path(base, rng, [(149, 196), (172, 176), (188, 164)], 6, BARK, 200)
+    stroke_path(cv, rng, [(150, 252), (146, 205), (150, 168)], 12, BARK, 220)
+    stroke_path(cv, rng, [(149, 200), (128, 178), (112, 168)], 6, BARK, 200)
+    stroke_path(cv, rng, [(149, 196), (172, 176), (188, 164)], 6, BARK, 200)
     for _ in range(46):
         a = rng.uniform(0, 2 * math.pi)
         rr = rng.uniform(0, 52)
-        dab(base, rng, 150 + math.cos(a) * rr * 1.15, 138 + math.sin(a) * rr * 0.8,
-            rng.uniform(7, 17), rng.choice([SAGE, SAGE, SHADE, (110, 140, 80)]), 150)
+        dab(cv, rng, 150 + math.cos(a) * rr * 1.15,
+            138 + math.sin(a) * rr * 0.8,
+            rng.uniform(7, 17),
+            rng.choice([SAGE, SAGE, SHADE, (110, 140, 80)]), 150)
     # House, centre-left: walls, roof, chimney, windows, vermilion door.
-    wash_poly(base, rng, [(392, 252), (612, 252), (612, 158), (392, 158)],
-              (238, 222, 188), 235)
-    # A darker edge stroke along the walls — the only "line" (STYLE.md §1).
-    d = ImageDraw.Draw(base, "RGBA")
-    d.rectangle([392, 158, 612, 252], outline=(150, 128, 92, 130), width=2)
-    wash_poly(base, rng, [(378, 162), (626, 162), (502, 104)],
-              TERRA, 240)
-    wash_poly(base, rng, [(384, 158), (620, 158), (502, 110)],
-              (168, 100, 62), 150)
+    cv.rect(392, 158, 220, 94, blend(WALL, PAPER, 235 / 255.0))
+    cv.frame(392, 158, 220, 94, 2, blend(WALL_EDGE, PAPER, 130 / 255.0))
+    wash_poly(cv, rng, [(378, 162), (626, 162), (502, 104)], TERRA, 240)
+    wash_poly(cv, rng, [(384, 158), (620, 158), (502, 110)], (168, 100, 62),
+              150)
     # Chimney + a wisp of smoke.
-    wash_poly(base, rng, [(566, 132), (588, 132), (588, 96), (566, 96)],
+    wash_poly(cv, rng, [(566, 132), (588, 132), (588, 96), (566, 96)],
               (150, 110, 88), 200)
-    stroke_path(base, rng, [(577, 92), (570, 74), (580, 58), (572, 44)],
+    stroke_path(cv, rng, [(577, 92), (570, 74), (580, 58), (572, 44)],
                 7, (150, 140, 130), 120)
     # Windows: warm light with ink mullions.
     for wx in (414, 556):
-        wash_poly(base, rng, [(wx, 226), (wx + 40, 226), (wx + 40, 188), (wx, 188)],
-                  WINDOW, 220)
-        d = ImageDraw.Draw(base, "RGBA")
-        d.line([(wx + 20, 188), (wx + 20, 226)], fill=INK + (220,), width=2)
-        d.line([(wx, 207), (wx + 40, 207)], fill=INK + (220,), width=2)
+        cv.rect(wx, 188, 40, 38, blend(WINDOW, PAPER, 220 / 255.0))
+        cv.vline(wx + 20, 188, 38, INK)
+        cv.hline(wx, 207, 40, INK)
     # The vermilion door — the accent, with a darker edge stroke.
-    wash_poly(base, rng, [(484, 252), (524, 252), (524, 196), (484, 196)],
-              DOOR, 235)
-    d = ImageDraw.Draw(base, "RGBA")
-    d.rounded_rectangle([484, 196, 524, 252], radius=8,
-                        outline=DOOR_DARK + (230,), width=3)
-    d.ellipse([514, 226, 519, 231], fill=(250, 240, 210, 235))
+    cv.rect(484, 196, 40, 56, blend(DOOR, PAPER, 235 / 255.0))
+    cv.frame(484, 196, 40, 56, 3, blend(DOOR_DARK, PAPER, 230 / 255.0))
+    cv.circle(516, 228, 3, (250, 240, 210))
     # Garden path from the door, a pale wash curving down.
-    wash_poly(base, rng, [(492, 252), (516, 252), (528, 292), (480, 292)],
-              (240, 228, 196), 160)
+    wash_poly(cv, rng, [(492, 252), (516, 252), (528, 292), (480, 292)],
+              PATH, 160)
     # Flowers along the garden band.
     for _ in range(26):
         fx = rng.uniform(60, 964)
         fy = rng.uniform(258, 288)
         if 470 < fx < 540:  # keep the path clear
             continue
-        dab(base, rng, fx, fy, rng.uniform(3, 6),
+        dab(cv, rng, fx, fy, rng.uniform(3, 6),
             rng.choice([FLOWER, FLOWER2, (250, 244, 228)]), 190)
     # The good chair on the porch, right: dusty blue armchair, warm cushion.
-    wash_poly(base, rng, [(706, 252), (796, 252), (796, 196), (706, 196)],
-              CHAIR, 240)
-    wash_poly(base, rng, [(696, 252), (714, 252), (714, 210), (696, 210)],
-              CHAIR_DARK, 230)
-    wash_poly(base, rng, [(788, 252), (806, 252), (806, 210), (788, 210)],
-              CHAIR_DARK, 230)
-    wash_poly(base, rng, [(714, 232), (788, 232), (788, 210), (714, 210)],
-              CUSHION, 235)
+    cv.rect(706, 196, 90, 56, blend(CHAIR, PAPER, 240 / 255.0))
+    cv.rect(696, 210, 18, 42, blend(CHAIR_DARK, PAPER, 230 / 255.0))
+    cv.rect(788, 210, 18, 42, blend(CHAIR_DARK, PAPER, 230 / 255.0))
+    cv.rect(714, 210, 74, 22, blend(CUSHION, PAPER, 235 / 255.0))
     # The cat, already curled on the cushion: ink blob, two ears, a tail curl.
-    wash_blob(base, rng, 752, 218, 20, 9, INK, 215)
-    d = ImageDraw.Draw(base, "RGBA")
-    d.polygon([(736, 212), (732, 200), (742, 206)], fill=INK + (220,))
-    d.polygon([(766, 212), (770, 200), (760, 206)], fill=INK + (220,))
-    stroke_path(base, rng, [(772, 220), (784, 224), (788, 214)], 4, INK, 200,
+    wash_blob(cv, rng, 752, 218, 20, 9, INK, 215)
+    cv.poly([(736, 212), (732, 200), (742, 206)], blend(INK, PAPER, 220 / 255.0))
+    cv.poly([(766, 212), (770, 200), (760, 206)], blend(INK, PAPER, 220 / 255.0))
+    stroke_path(cv, rng, [(772, 220), (784, 224), (788, 214)], 4, INK, 200,
                 bristles=False)
-
-
-def hand_note(base, rng, text, cx, cy, size, angle, color=INK):
-    """Hand-written annotation, drawn twice over a paper halo, slight tilt."""
-    f = load_font("NotoSerif-Italic", size)
-    tw = int(f.getlength(text))
-    tmp = Image.new("RGBA", (tw + 24, size + 24), (0, 0, 0, 0))
-    td = ImageDraw.Draw(tmp)
-    td.text((12, 8), text, font=f, fill=PAPER + (200,))
-    td.text((12, 8), text, font=f, fill=color + (235,))
-    tmp = tmp.rotate(angle, expand=True, resample=Image.BICUBIC)
-    base.alpha_composite(tmp, (int(cx - tmp.width / 2), int(cy - tmp.height / 2)))
-    return tmp.width
 
 
 # ------------------------------------------------------------------- text ---
@@ -313,11 +457,12 @@ LETTER = [
 ]
 
 
-def wrap(draw, text, font, width):
+def wrap(text, max_chars):
+    """Greedy word wrap; returns a list of lines, each <= max_chars."""
     lines, cur = [], ""
     for word in text.split(" "):
         trial = f"{cur} {word}".strip()
-        if draw.textlength(trial, font=font) <= width:
+        if len(trial) <= max_chars:
             cur = trial
         else:
             if cur:
@@ -328,82 +473,90 @@ def wrap(draw, text, font, width):
     return lines
 
 
-def draw_wax_seal(base, rng, cx, cy, r):
+def draw_wax_seal(cv, rng, cx, cy, r):
     """Vermilion wax seal: irregular edge, inner ring, tiny house glyph."""
     pts = []
     for i in range(36):
         a = 2 * math.pi * i / 36
         rr = r * (1 + rng.uniform(-0.06, 0.06))
         pts.append((cx + math.cos(a) * rr, cy + math.sin(a) * rr))
-    wash_poly(base, rng, pts, DOOR, 240)
-    d = ImageDraw.Draw(base, "RGBA")
-    d.ellipse([cx - r * 0.72, cy - r * 0.72, cx + r * 0.72, cy + r * 0.72],
-              outline=(250, 235, 210, 220), width=2)
-    # Tiny house: square + roof + door, in the darker vermilion.
-    d.polygon([(cx - 13, cy + 2), (cx + 13, cy + 2), (cx, cy - 12)],
-              outline=DOOR_DARK + (240,), width=3)
-    d.rectangle([cx - 11, cy + 2, cx + 11, cy + 14],
-                outline=DOOR_DARK + (240,), width=3)
-    d.rectangle([cx - 3, cy + 5, cx + 3, cy + 14], fill=DOOR_DARK + (240,))
+    wash_poly(cv, rng, pts, DOOR, 240)
+    cv.ring(cx, cy, int(r * 0.72), (250, 235, 210), 2)
+    # Tiny house: roof + walls + door, in the darker vermilion.
+    cv.poly([(cx - 13, cy + 2), (cx + 13, cy + 2), (cx, cy - 12)],
+            DOOR_DARK)
+    cv.frame(cx - 11, cy + 2, 22, 12, 3, DOOR_DARK)
+    cv.rect(cx - 3, cy + 5, 6, 9, DOOR_DARK)
 
 
 # ------------------------------------------------------------------- main ---
 def render():
     rng = random.Random(SEED)
-    img = make_paper(rng)
-    base = img.convert("RGBA")
+    cv = make_paper(rng)
 
-    paint_vignette(base, rng)
+    paint_vignette(cv, rng)
 
-    d = ImageDraw.Draw(base, "RGBA")
     # Caption under the vignette: small tracked capitals (measured label).
-    cap_f = load_font("NotoSerif-Regular", 15)
-    caption = "T H E   G A R D E N ,   T H I S   M O R N I N G   \u00b7   2 1 \u00b0 C"
-    d.text((W - 72 - d.textlength(caption, font=cap_f), 300), caption,
-           font=cap_f, fill=INK_SOFT + (200,))
+    caption = ("T H E   G A R D E N ,   T H I S   M O R N I N G   "
+               "\u00b7   2 1 \u00b0 C")
+    cv.text(W - 72 - text_width(caption, 2), 300, caption, 2, INK_SOFT)
 
     # Hand-written annotation + pen leader line to the chair (specimen+note).
-    hand_note(base, rng, "the good chair \u2014 reserved for you.",
-              792, 122, 24, -4)
-    d = ImageDraw.Draw(base, "RGBA")
-    d.line([(772, 140), (762, 172), (754, 196)], fill=INK + (220,), width=2)
-    d.ellipse([750, 192, 760, 202], fill=INK + (220,))
+    cv.text(600, 108, "the good chair \u2014 reserved for you.", 2, INK)
+    cv.line(772, 140, 762, 172, INK, 2)
+    cv.line(762, 172, 754, 196, INK, 2)
+    cv.circle(755, 197, 5, INK)
 
     # Title.
-    title_f = load_font("NotoSerif-Bold", 52)
     title = "An Invitation"
-    d.text(((W - d.textlength(title, font=title_f)) / 2, 322), title,
-           font=title_f, fill=INK)
+    cv.text_centred(0, 322, W, title, 5, INK)
     # Thin ink rule with a small vermilion dot.
-    d.line([(392, 392), (612, 392)], fill=INK + (200,), width=2)
-    d.ellipse([518, 386, 530, 398], fill=DOOR + (235,))
+    cv.hline(392, 392, 220, INK)
+    cv.circle(524, 392, 6, DOOR)
 
     # The letter.
-    body_f = load_font("NotoSerif-Regular", 27)
-    line_h = 40
-    para_gap = 14
-    x0, width = 72, 880
+    line_h = 28
+    para_gap = 10
+    x0, max_chars = 72, 48
     y = 414
     for text, kind in LETTER:
-        for line in wrap(d, text, body_f, width):
-            d.text((x0, y), line, font=body_f, fill=INK)
+        for line in wrap(text, max_chars):
+            cv.text(x0, y, line, 3, INK)
             y += line_h
         y += para_gap
-    # Signature, hand-written in italic.
-    sig_f = load_font("NotoSerif-Italic", 30)
-    d.text((x0, y + 6), "With warmth,", font=sig_f, fill=INK)
-    d.text((x0, y + 44), "Your Host", font=sig_f, fill=INK)
+    # Signature.
+    cv.text(x0, y + 6, "With warmth,", 3, INK)
+    cv.text(x0, y + 44, "Your Host", 3, INK)
     # P.S. under the signature.
-    ps_f = load_font("NotoSerif-Italic", 24)
-    d.text((x0, y + 92), "P.S. Bring nothing. The chair is already yours.",
-           font=ps_f, fill=INK_SOFT + (235,))
+    cv.text(x0, y + 92, "P.S. Bring nothing. The chair is already yours.",
+            2, INK_SOFT)
     # Wax seal, bottom right.
-    draw_wax_seal(base, rng, 896, y + 52, 46)
+    draw_wax_seal(cv, rng, 896, y + 52, 46)
 
-    return base.convert("RGB")
+    return cv
 
 
-def save_entry(img, out_path):
+# ---- PNG encoder (stdlib only: zlib + struct) ----
+def _chunk(kind, data):
+    out = struct.pack(">I", len(data)) + kind + data
+    out += struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return out
+
+
+def encode_png(cv):
+    raw = bytearray()
+    for yy in range(cv.h):
+        raw.append(0)  # filter: None
+        base = yy * cv.w * 3
+        raw += cv.px[base:base + cv.w * 3]
+    ihdr = struct.pack(">IIBBBBB", cv.w, cv.h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + _chunk(b"IEND", b""))
+
+
+def save_entry(data, out_path):
     """Save the entry PNG, defending against a not-yet-writable output dir.
 
     The grader mounts the output directory itself; depending on the sandbox
@@ -422,26 +575,29 @@ def save_entry(img, out_path):
     except OSError:
         pass
     try:
-        img.save(out_path, format="PNG", optimize=True)
+        with open(out_path, "wb") as f:
+            f.write(data)
     except PermissionError:
         try:
             os.chmod(out_dir, 0o777)
         except OSError:
             pass
-        img.save(out_path, format="PNG", optimize=True)
+        with open(out_path, "wb") as f:
+            f.write(data)
 
 
 def main():
-    img = render()
+    cv = render()
+    data = encode_png(cv)
     # The grader names the output dir via MAKEFUN_OUTPUT_DIR; /output is
     # the documented default when the variable is absent.
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     out_path = os.path.join(out_dir, "entry.png")
-    save_entry(img, out_path)
+    save_entry(data, out_path)
     size = os.path.getsize(out_path)
-    print(f"wrote {out_path}: {img.width}x{img.height}, {size} bytes")
-    if img.width > 1024 or img.height > 1024 or size > 1048576:
-        print("GATE FAIL: image exceeds 1024x1024 or 1 MiB", file=sys.stderr)
+    print(f"wrote {out_path}: {W}x{H}, {size} bytes")
+    if size > 1048576:
+        print("GATE FAIL: image exceeds 1 MiB", file=sys.stderr)
         sys.exit(1)
 
 
